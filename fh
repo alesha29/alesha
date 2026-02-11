@@ -1,0 +1,430 @@
+import hashlib
+import hmac
+import logging
+from datetime import datetime, timezone
+from io import BytesIO
+import re
+
+from telegram import Update, InputFile, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes, CallbackQueryHandler
+import qrcode
+
+# Настройка логирования
+logging.basicConfig(
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    level=logging.INFO
+)
+logger = logging.getLogger(__name__)
+
+# ============================================
+# ВАШ ТОКЕН ТЕЛЕГРАМ БОТА
+# ============================================
+BOT_TOKEN = "YOUR_BOT_TOKEN_HERE"  # <- ЗАМЕНИТЕ НА ВАШ ТОКЕН
+
+
+class OFQRGenerator:
+    """Генератор OFQR кодов с автоматическим UTC timestamp"""
+    
+    @staticmethod
+    def extract_private_key(private_key_hex: str) -> bytes:
+        """
+        Извлечение секретного ключа из приватного ключа в формате DER
+        Формат: 308187...0201010420 + 32 байта ключа + ...
+        """
+        try:
+            private_key_hex = private_key_hex.strip().replace(' ', '').replace('\n', '')
+            
+            # Ищем маркер приватного ключа
+            marker = "0201010420"
+            marker_index = private_key_hex.find(marker)
+            
+            if marker_index != -1:
+                key_start = marker_index + len(marker)
+                secret_key_hex = private_key_hex[key_start:key_start + 64]
+                logger.info("✅ Ключ извлечен из DER формата")
+                return bytes.fromhex(secret_key_hex)
+            else:
+                if len(private_key_hex) >= 64:
+                    logger.warning("⚠️ Маркер DER не найден, использую первые 64 символа")
+                    return bytes.fromhex(private_key_hex[:64])
+                else:
+                    raise ValueError("Недостаточная длина ключа")
+                    
+        except Exception as e:
+            logger.error(f"❌ Ошибка извлечения ключа: {e}")
+            raise
+    
+    @staticmethod
+    def get_current_utc_timestamp() -> str:
+        """Текущее UTC время в формате YYYYMMDDHHMMSS"""
+        return datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+    
+    @staticmethod
+    def format_utc_timestamp(timestamp: str) -> str:
+        """Форматирование timestamp в читаемый вид"""
+        if len(timestamp) == 14:
+            return f"{timestamp[:4]}-{timestamp[4:6]}-{timestamp[6:8]} {timestamp[8:10]}:{timestamp[10:12]}:{timestamp[12:14]} UTC"
+        return timestamp
+    
+    @staticmethod
+    def generate_timestamp(custom_timestamp: str = None) -> str:
+        """Генерация timestamp (по умолчанию - текущее UTC)"""
+        if custom_timestamp:
+            custom_timestamp = re.sub(r'[^0-9]', '', custom_timestamp)
+            if re.match(r'^\d{14}$', custom_timestamp):
+                return custom_timestamp
+            else:
+                raise ValueError("Неверный формат timestamp. Используйте YYYYMMDDHHMMSS")
+        return OFQRGenerator.get_current_utc_timestamp()
+    
+    @staticmethod
+    def generate_signature(secret_key: bytes, data_string: str) -> str:
+        """Генерация HMAC-SHA512 подписи"""
+        return hmac.new(secret_key, data_string.encode('utf-8'), hashlib.sha512).hexdigest()
+    
+    @classmethod
+    def generate_ofqr(cls, card_number: str, transaction_key: str, 
+                     private_key_hex: str, timestamp: str = None) -> dict:
+        """Генерация полной строки OFQR"""
+        secret_key = cls.extract_private_key(private_key_hex)
+        ts = cls.generate_timestamp(timestamp)
+        data_string = f"{card_number};{ts};{transaction_key}"
+        signature = cls.generate_signature(secret_key, data_string)
+        
+        return {
+            'ofqr_string': f"OFQR.{data_string}.{signature}",
+            'card_number': card_number,
+            'timestamp': ts,
+            'readable_time': cls.format_utc_timestamp(ts),
+            'transaction_key': transaction_key,
+            'signature': signature,
+            'length': len(f"OFQR.{data_string}.{signature}"),
+            'utc_auto': timestamp is None
+        }
+    
+    @staticmethod
+    def create_qr_code(ofqr_string: str) -> BytesIO:
+        """Создание QR-кода"""
+        qr = qrcode.QRCode(
+            version=10,
+            error_correction=qrcode.constants.ERROR_CORRECT_H,
+            box_size=10,
+            border=4,
+        )
+        qr.add_data(ofqr_string)
+        qr.make(fit=True)
+        
+        img = qr.make_image(fill_color="black", back_color="white")
+        bio = BytesIO()
+        img.save(bio, format='PNG')
+        bio.seek(0)
+        return bio
+
+
+# ============================================
+# ОБРАБОТЧИКИ КОМАНД
+# ============================================
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Команда /start"""
+    utc_now = OFQRGenerator.get_current_utc_timestamp()
+    await update.message.reply_text(
+        f"🔐 **OFQR Генератор**\n\n"
+        f"⏰ **Текущее UTC:** `{utc_now}`\n"
+        f"└ {OFQRGenerator.format_utc_timestamp(utc_now)}\n\n"
+        f"**Отправьте данные в формате:**\n"
+        f"`<карта> <ключ> <приватный ключ>`\n\n"
+        f"**Пример:**\n"
+        f"`7789777142338594 21995542 30818702010030...`\n\n"
+        f"**Команды:**\n"
+        f"/help - инструкция\n"
+        f"/utc - показать время\n"
+        f"/generate - пошаговый ввод",
+        parse_mode='Markdown'
+    )
+
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Команда /help"""
+    await update.message.reply_text(
+        "📖 **Инструкция**\n\n"
+        "**1️⃣ Простой формат (UTC автоматически):**\n"
+        "`<карта> <ключ> <приватный ключ>`\n\n"
+        "**2️⃣ С кастомным timestamp:**\n"
+        "`<карта> <ключ> <приватный ключ> <timestamp>`\n"
+        "`timestamp: YYYYMMDDHHMMSS`\n\n"
+        "**3️⃣ Формат ключ:значение:**\n"
+        "`card: 7789777142338594`\n"
+        "`key: 21995542`\n"
+        "`private: 30818702010030...`\n"
+        "`timestamp: 20260202110229` (необязательно)\n\n"
+        "**4️⃣ Пошаговый ввод:**\n"
+        "`/generate`\n\n"
+        "✅ **Timestamp по умолчанию = UTC**",
+        parse_mode='Markdown'
+    )
+
+
+async def utc(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Команда /utc - показать текущее UTC время"""
+    utc_now = OFQRGenerator.get_current_utc_timestamp()
+    await update.message.reply_text(
+        f"🕐 **Текущее UTC время:**\n"
+        f"`{utc_now}`\n"
+        f"└ {OFQRGenerator.format_utc_timestamp(utc_now)}",
+        parse_mode='Markdown'
+    )
+
+
+async def generate(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Команда /generate - пошаговая генерация"""
+    context.user_data.clear()
+    context.user_data['step'] = 'card'
+    utc_now = OFQRGenerator.get_current_utc_timestamp()
+    
+    await update.message.reply_text(
+        f"🔄 **Пошаговая генерация**\n\n"
+        f"⏰ UTC будет: `{utc_now}`\n\n"
+        f"**Шаг 1/4:** Введите номер карты (16 цифр):",
+        parse_mode='Markdown'
+    )
+
+
+async def handle_generate(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработка пошагового ввода"""
+    user_data = context.user_data
+    step = user_data.get('step')
+    
+    if not step:
+        return False
+    
+    text = update.message.text.strip()
+    
+    if step == 'card':
+        if not re.match(r'^\d{16}$', text):
+            await update.message.reply_text("❌ Нужно 16 цифр:")
+            return True
+        user_data['card'] = text
+        user_data['step'] = 'key'
+        await update.message.reply_text("✅ Карта принята\n\n**Шаг 2/4:** Введите ключ транзакции (8 цифр):", parse_mode='Markdown')
+        return True
+        
+    elif step == 'key':
+        if not re.match(r'^\d{8}$', text):
+            await update.message.reply_text("❌ Нужно 8 цифр:")
+            return True
+        user_data['key'] = text
+        user_data['step'] = 'private'
+        await update.message.reply_text("✅ Ключ принят\n\n**Шаг 3/4:** Введите приватный ключ:", parse_mode='Markdown')
+        return True
+        
+    elif step == 'private':
+        private = text.replace(' ', '').replace('\n', '')
+        if len(private) < 128:
+            await update.message.reply_text("❌ Слишком короткий ключ (нужно минимум 128 hex символов):")
+            return True
+        user_data['private'] = private
+        user_data['step'] = 'timestamp'
+        
+        utc_now = OFQRGenerator.get_current_utc_timestamp()
+        keyboard = [[
+            InlineKeyboardButton("⏭ UTC сейчас", callback_data="utc_now"),
+            InlineKeyboardButton("❌ Отмена", callback_data="cancel")
+        ]]
+        
+        await update.message.reply_text(
+            f"✅ Приватный ключ принят\n\n"
+            f"**Шаг 4/4:** Выберите timestamp\n\n"
+            f"🕐 **UTC сейчас:** `{utc_now}`\n"
+            f"└ {OFQRGenerator.format_utc_timestamp(utc_now)}\n\n"
+            f"• Нажмите **UTC сейчас** или введите свой timestamp (YYYYMMDDHHMMSS):",
+            reply_markup=InlineKeyboardMarkup(keyboard),
+            parse_mode='Markdown'
+        )
+        return True
+    
+    return False
+
+
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработка текстовых сообщений"""
+    
+    # Проверяем пошаговый ввод
+    if await handle_generate(update, context):
+        return
+    
+    text = update.message.text.strip()
+    parts = text.split()
+    
+    try:
+        # Формат: card key private_key [timestamp]
+        if len(parts) >= 3:
+            card, key, private = parts[0], parts[1], parts[2]
+            timestamp = parts[3] if len(parts) > 3 else None
+            
+            if not re.match(r'^\d{16}$', card):
+                await update.message.reply_text("❌ Номер карты должен быть 16 цифр")
+                return
+            if not re.match(r'^\d{8}$', key):
+                await update.message.reply_text("❌ Ключ должен быть 8 цифр")
+                return
+            
+            await generate_qr(update, card, key, private, timestamp)
+            
+        # Формат: key: value
+        elif ':' in text or '=' in text:
+            data = {}
+            for line in text.split('\n'):
+                if ':' in line:
+                    k, v = line.split(':', 1)
+                    data[k.strip().lower()] = v.strip()
+                elif '=' in line:
+                    k, v = line.split('=', 1)
+                    data[k.strip().lower()] = v.strip()
+            
+            if 'card' in data and 'key' in data and 'private' in data:
+                await generate_qr(
+                    update,
+                    data['card'],
+                    data['key'],
+                    data['private'],
+                    data.get('timestamp')
+                )
+            else:
+                await update.message.reply_text(
+                    "❌ Нужны поля: card, key, private\n"
+                    "Пример:\n"
+                    "card: 7789777142338594\n"
+                    "key: 21995542\n"
+                    "private: 30818702010030..."
+                )
+        else:
+            utc_now = OFQRGenerator.get_current_utc_timestamp()
+            await update.message.reply_text(
+                f"❓ **Формат не распознан**\n\n"
+                f"**Используйте:**\n"
+                f"`<карта> <ключ> <приватный ключ>`\n\n"
+                f"**Пример с авто UTC:**\n"
+                f"`7789777142338594 21995542 30818702010030...`\n"
+                f"_⏰ Будет {utc_now}_\n\n"
+                f"/help - подробнее",
+                parse_mode='Markdown'
+            )
+            
+    except Exception as e:
+        await update.message.reply_text(f"❌ Ошибка: {str(e)[:100]}...")
+
+
+async def generate_qr(update, card: str, key: str, private: str, timestamp: str = None):
+    """Генерация и отправка QR-кода"""
+    try:
+        msg = await update.message.reply_text("⏳ Генерация OFQR...")
+        
+        result = OFQRGenerator.generate_ofqr(card, key, private, timestamp)
+        qr_image = OFQRGenerator.create_qr_code(result['ofqr_string'])
+        
+        status = "✅ Авто UTC" if result['utc_auto'] else "📌 Пользовательский"
+        
+        caption = (
+            f"✅ **OFQR сгенерирован**\n\n"
+            f"**⏰ Timestamp:**\n"
+            f"`{result['timestamp']}`\n"
+            f"{result['readable_time']}\n"
+            f"{status}\n\n"
+            f"**💳 Карта:** `{result['card_number']}`\n"
+            f"**🔑 Ключ:** `{result['transaction_key']}`\n"
+            f"**📝 Подпись:** `{result['signature'][:32]}...`\n"
+            f"**📊 Данные:** {result['length']} символов\n\n"
+            f"🔄 /generate - новый код\n"
+            f"🕐 /utc - текущее время"
+        )
+        
+        await msg.delete()
+        await update.message.reply_photo(
+            photo=InputFile(qr_image, filename=f"ofqr_{result['timestamp']}.png"),
+            caption=caption,
+            parse_mode='Markdown'
+        )
+        
+    except Exception as e:
+        await update.message.reply_text(f"❌ Ошибка: {str(e)[:200]}")
+
+
+async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработка callback кнопок"""
+    query = update.callback_query
+    await query.answer()
+    
+    if query.data == "utc_now":
+        user_data = context.user_data
+        if all(k in user_data for k in ['card', 'key', 'private']):
+            await generate_qr(
+                query,
+                user_data['card'],
+                user_data['key'],
+                user_data['private'],
+                None
+            )
+            await query.message.delete()
+            user_data.clear()
+        else:
+            await query.edit_message_text("❌ Ошибка. /generate - начать заново")
+    
+    elif query.data == "cancel":
+        context.user_data.clear()
+        await query.edit_message_text("❌ Отменено. /generate - новая генерация")
+
+
+async def error(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработка ошибок"""
+    logger.error(f"Ошибка: {context.error}")
+    try:
+        if update and update.message:
+            await update.message.reply_text("❌ Внутренняя ошибка. Попробуйте позже.")
+    except:
+        pass
+
+
+# ============================================
+# ЗАПУСК БОТА
+# ============================================
+
+def main():
+    """Запуск бота"""
+    if BOT_TOKEN == "YOUR_BOT_TOKEN_HERE":
+        print("\n⚠️  ВНИМАНИЕ: Замените BOT_TOKEN на ваш токен!")
+        print("   1. Напишите @BotFather в Telegram")
+        print("   2. Создайте нового бота командой /newbot")
+        print("   3. Скопируйте полученный токен в BOT_TOKEN\n")
+        return
+    
+    app = Application.builder().token(BOT_TOKEN).build()
+    
+    # Команды
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(CommandHandler("utc", utc))
+    app.add_handler(CommandHandler("generate", generate))
+    
+    # Сообщения
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    
+    # Callback
+    app.add_handler(CallbackQueryHandler(callback_handler))
+    
+    # Ошибки
+    app.add_error_handler(error)
+    
+    print("\n" + "="*50)
+    print("✅ OFQR БОТ ЗАПУЩЕН")
+    print("="*50)
+    print(f"🕐 UTC: {OFQRGenerator.get_current_utc_timestamp()}")
+    print("📦 Нажмите Ctrl+C для остановки")
+    print("="*50 + "\n")
+    
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+if __name__ == '__main__':
+    # pip install python-telegram-bot qrcode[pil] pillow
+    main()
