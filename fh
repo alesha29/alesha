@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 # ============================================
 # ВАШ ТОКЕН ТЕЛЕГРАМ БОТА
 # ============================================
-BOT_TOKEN = "YOUR_BOT_TOKEN_HERE"  # <- ЗАМЕНИТЕ НА ВАШ ТОКЕН
+BOT_TOKEN = "8566858756:AAELVrlZ_jCJcM_Rwc44EOKrnxypApZROTM"  # <- ЗАМЕНИТЕ НА ВАШ ТОКЕН
 
 
 class OFQRGenerator:
